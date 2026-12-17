@@ -64,7 +64,7 @@
     // GitHub Pages lacks COOP/COEP headers, so keep WASM fallback single-threaded to avoid warnings
     env.backends.onnx.wasm.numThreads = 1;
 
-    const MODEL_ID = "onnx-community/Qwen2.5-0.5B-Instruct";
+    const MODEL_ID = "onnx-community/Qwen2.5-1.5B-Instruct";
     let generator = null;
     let activeDevice = "wasm";
 
