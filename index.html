@@ -69,7 +69,7 @@
         try {
           const files = new Map();
           generator = await pipeline("text-generation", MODEL_ID, {
-            device: "wasm",
+            device: "wengpu",
             dtype: "q4",
             progress_callback: (info) => {
               if (info.status === "progress" && info.total) {
