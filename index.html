@@ -23,7 +23,7 @@
     .bar-bg { width: 100%; height: 6px; background: #1f2937; border-radius: 4px; overflow: hidden; margin-top: 4px; }
     #bar-fill { width: 0%; height: 100%; background: #10b981; transition: width 0.2s; }
     #chat { flex: 1; overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 10px; }
-    .msg { max-width: 88%; padding: 10px 14px; border-radius: 14px; font-size: 14px; line-height: 1.5; word-wrap: break-word; }
+    .msg { max-width: 88%; padding: 10px 14px; border-radius: 14px; font-size: 14px; line-height: 1.55; word-wrap: break-word; }
     .user { align-self: flex-end; background: #4f46e5; color: #fff; border-bottom-right-radius: 4px; white-space: pre-wrap; }
     .bot { align-self: flex-start; background: #111827; border: 1px solid #1f2937; color: #e5e7eb; border-bottom-left-radius: 4px; }
     .bot p { margin: 0 0 8px; }
@@ -32,6 +32,7 @@
     .bot code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; background: rgba(255,255,255,0.08); padding: 1px 4px; border-radius: 4px; font-size: 12.5px; }
     .bot pre code { background: none; padding: 0; }
     .bot ul, .bot ol { padding-left: 20px; margin: 6px 0; }
+    .bot .katex-display { margin: 10px 0; overflow-x: auto; overflow-y: hidden; padding: 2px 0; }
     .latexjs-doc { background: #f8fafc; color: #0f172a; border-radius: 8px; padding: 10px; margin: 8px 0; overflow-x: auto; }
     form { background: #111827; padding: 10px; border-top: 1px solid #1f2937; display: flex; gap: 8px; }
     input { flex: 1; background: #090d16; border: 1px solid #374151; color: #fff; padding: 10px 12px; border-radius: 8px; font-size: 14px; outline: none; }
@@ -65,7 +66,7 @@
   </div>
 
   <main id="chat">
-    <div class="msg bot">Tap <strong>Load Model</strong> to compile Qwen 1.5B (4-bit) onto your GPU. Supports Markdown (<code>marked</code>), math (<code>KaTeX</code>), and <code>\begin{document}...\end{document}</code> (<code>latex.js</code>).</div>
+    <div class="msg bot">Tap <strong>Load Model</strong> to compile Qwen 1.5B (4-bit) onto your GPU. Supports Markdown (<code>marked</code>), math (<code>KaTeX</code> + LLM <code>[... ]</code>/<code>(x)</code> normalization), and <code>\begin{document}...\end{document}</code> (<code>latex.js</code>).</div>
   </main>
 
   <form id="form">
@@ -238,7 +239,10 @@
     const input = document.getElementById("input");
     const sendBtn = document.getElementById("send-btn");
 
-    const SYSTEM_MSG = { role: "system", content: "You are a helpful, concise AI assistant." };
+    const SYSTEM_MSG = {
+      role: "system",
+      content: "You are a helpful, concise AI assistant. Always format math using $...$ for inline math and $$...$$ for display equations."
+    };
     let history = [SYSTEM_MSG];
     let activeBubble = null;
     let replyBuffer = "";
@@ -267,6 +271,36 @@
       }
     }
 
+    // Normalize common small-LLM math quirks outside fenced code blocks
+    function normalizeMathDelimiters(text) {
+      const codeBlocks = [];
+      let protectedText = text.replace(/```[\s\S]*?```|`[^`\n]+`/g, (m) => {
+        codeBlocks.push(m);
+        return `@@CODE_${codeBlocks.length - 1}@@`;
+      });
+
+      // Replace Unicode √3 when followed by = or ^ or inside math-like runs if needed
+      protectedText = protectedText.replace(/√\s*([a-zA-Z0-9]+)/g, "\\sqrt{$1}");
+
+      // Standalone [ ... ] block math -> $$ ... $$
+      protectedText = protectedText.replace(/(^|\n)\[\s*\n?([\s\S]*?)\n?\s*\](\s*(?:\n|$))/g, (_, pre, body, post) => {
+        if (/\\|[_^=<>]/.test(body)) {
+          return `${pre}$$\n${body.trim()}\n$$${post}`;
+        }
+        return _;
+      });
+
+      // Single-symbol or short math-like (a), (b), (x^2) in prose when surrounded by spaces/words
+      protectedText = protectedText.replace(/(^|[\s.,:;!?])\(\s*([a-zA-Z](?:[_^]\{?[a-zA-Z0-9]+\}?|[0-9]+)?)\s*\)(?=[\s.,:;!?]|$)/g, (m, lead, sym) => {
+        if (/^(?:a|an|as|at|by|do|go|he|if|in|is|it|me|my|no|of|ok|on|or|so|to|up|us|we)$/i.test(sym) && !/[^a-zA-Z]/.test(sym)) {
+          return m;
+        }
+        return `${lead}$${sym}$`;
+      });
+
+      return protectedText.replace(/@@CODE_(\d+)@@/g, (_, idx) => codeBlocks[Number(idx)]);
+    }
+
     function renderLatexJsBlocks(container) {
       const latexjs = window.latexjs;
       if (!latexjs) return;
@@ -288,7 +322,6 @@
     function renderMathInElement(container) {
       if (!window.katex) return;
 
-      // Protect code/latexjs blocks by walking text nodes outside them
       const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
       const textNodes = [];
       let node;
@@ -348,10 +381,11 @@
         el.textContent = "...";
         return;
       }
+      const normalized = normalizeMathDelimiters(rawText);
       if (window.marked) {
-        el.innerHTML = window.marked.parse(rawText, { breaks: true, gfm: true });
+        el.innerHTML = window.marked.parse(normalized, { breaks: true, gfm: true });
       } else {
-        el.textContent = rawText;
+        el.textContent = normalized;
       }
       renderMathInElement(el);
       if (isFinal) renderLatexJsBlocks(el);
@@ -546,7 +580,6 @@
       addMsg("bot", "Conversation history cleared.");
     });
 
-    // Use Send button to stop generation when active
     sendBtn.addEventListener("click", () => {
       if (!isGenerating || !worker) return;
       sendBtn.disabled = true;
