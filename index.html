@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
-  <title>Qwen 0.5B WebGPU Chat</title>
+  <title>Qwen 1.5B WebGPU Chat</title>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body { font-family: system-ui, -apple-system, sans-serif; background: #090d16; color: #f1f5f9; height: 100dvh; display: flex; flex-direction: column; }
@@ -30,8 +30,8 @@
 
   <header>
     <div>
-      <h1>Qwen2.5-0.5B (Wasm)</h1>
-      <div id="status">checking webgpu</div>
+      <h1>Qwen2.5-1.5B (WebGPU)</h1>
+      <div id="status">Checking WebGPU...</div>
     </div>
     <div class="btn-group">
       <button id="clear-btn" class="secondary" disabled>Clear</button>
@@ -48,7 +48,7 @@
   </div>
 
   <main id="chat">
-    <div class="msg bot">Tap <strong>Load Model</strong> to compile Qwen 0.5B (4-bit) onto your GPU. After the first download, GitHub Pages HTTPS keeps it cached on your phone.</div>
+    <div class="msg bot">Tap <strong>Load Model</strong> to compile Qwen 1.5B (4-bit) onto your GPU. After the first download, GitHub Pages HTTPS keeps it cached on your phone.</div>
   </main>
 
   <form id="form">
@@ -57,80 +57,91 @@
   </form>
 
   <!-- Inline Web Worker -->
+  
+  <!-- Inline Web Worker -->
   <script id="worker-code" type="javascript/worker">
-    import { pipeline, TextStreamer, env } from "https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2";
+    import * as webllm from "https://cdn.jsdelivr.net/npm/@mlc-ai/web-llm@0.2.89/+esm";
 
-    env.allowLocalModels = false;
-    // GitHub Pages lacks COOP/COEP headers, so keep WASM fallback single-threaded to avoid warnings
-    env.backends.onnx.wasm.numThreads = 1;
-
-    const MODEL_ID = "onnx-community/Qwen2.5-0.5B-Instruct";
-    let generator = null;
-    let activeDevice = "wasm";
-
-    async function detectDevice() {
-      if ("gpu" in navigator) {
-        const adapter = await navigator.gpu.requestAdapter();
-        if (adapter) return "webgpu";
-      }
-      return "wasm";
-    }
+    // 1.5B 4-bit model (~1.1 GB) - adjust if your Mali-G615 driver hits memory/shader limits
+    const selectedModel = "Qwen2.5-1.5B-Instruct-q4f16_1-MLC";
+    let engine = null;
 
     self.onmessage = async (e) => {
-      const { type, messages } = e.data;
+      const msg = e.data;
 
-      if (type === "init") {
-        
-        self.postMessage({ type: "device", device: activeDevice });
+      if (msg.type === "init") {
+        const hasWebGPU = typeof navigator !== "undefined" && !!navigator.gpu;
+        self.postMessage({
+          type: "device",
+          device: hasWebGPU ? "webgpu" : "unsupported",
+        });
+        return;
       }
 
-      if (type === "load") {
-        try {
-          const files = new Map();
-          generator = await pipeline("text-generation", MODEL_ID, {
-            device: activeDevice,
-            dtype: "q4",
-            progress_callback: (info) => {
-              if (info.status === "progress" && info.total) {
-                files.set(info.file, { loaded: info.loaded, total: info.total });
-                let loaded = 0, total = 0;
-                for (const f of files.values()) { loaded += f.loaded; total += f.total; }
-                self.postMessage({ type: "progress", pct: Math.round((loaded / total) * 100), file: info.file });
-              }
-            }
+      if (msg.type === "load") {
+        if (!navigator.gpu) {
+          self.postMessage({
+            type: "error",
+            error: "WebGPU not supported in this browser",
           });
-          self.postMessage({ type: "ready", device: activeDevice });
-        } catch (err) {
-          self.postMessage({ type: "error", error: err.message });
+          return;
         }
+
+        try {
+          engine = await webllm.CreateMLCEngine(
+            selectedModel,
+            {
+              initProgressCallback: (report) => {
+                const pct = Math.round((report.progress || 0) * 100);
+                self.postMessage({
+                  type: "progress",
+                  file: report.text || "Loading...",
+                  pct,
+                });
+              },
+            },
+            {
+              context_window_size: 2048,
+            }
+          );
+
+          self.postMessage({ type: "ready", device: "webgpu" });
+        } catch (err) {
+          self.postMessage({ type: "error", error: String(err) });
+        }
+        return;
       }
 
-      if (type === "generate" && generator) {
+      if (msg.type === "generate") {
+        if (!engine) {
+          self.postMessage({ type: "error", error: "Model not loaded" });
+          return;
+        }
+
         try {
+          const t0 = performance.now();
           let tokenCount = 0;
-          const startTime = performance.now();
 
-          const streamer = new TextStreamer(generator.tokenizer, {
-            skip_prompt: true,
-            skip_special_tokens: true,
-            callback_function: (token) => {
-              tokenCount++;
-              self.postMessage({ type: "token", token });
-            }
-          });
-
-          await generator(messages, {
-            max_new_tokens: 128,
+          const chunks = await engine.chat.completions.create({
+            messages: msg.messages,
             temperature: 0.7,
-            do_sample: true,
-            streamer
+            max_tokens: 512,
+            stream: true,
           });
 
-          const elapsedSec = (performance.now() - startTime) / 1000;
-          const tps = elapsedSec > 0 ? (tokenCount / elapsedSec).toFixed(1) : "0";
+          for await (const chunk of chunks) {
+            const delta = chunk.choices[0]?.delta?.content || "";
+            if (delta) {
+              tokenCount++;
+              self.postMessage({ type: "token", token: delta });
+            }
+          }
+
+          const elapsedSec = Math.max((performance.now() - t0) / 1000, 0.001);
+          const tps = (tokenCount / elapsedSec).toFixed(1);
           self.postMessage({ type: "done", tps });
         } catch (err) {
-          self.postMessage({ type: "error", error: err.message });
+          self.postMessage({ type: "error", error: String(err) });
         }
       }
     };
